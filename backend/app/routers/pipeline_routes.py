@@ -2,10 +2,16 @@
 from __future__ import annotations
 
 from fastapi import APIRouter
+from pydantic import BaseModel
 
 from app.services import pipeline
+from app.services.discharge import DischargeService
 
 router = APIRouter(prefix="/api/pipeline", tags=["跨模块编排"])
+
+
+class EvidenceSelectPayload(BaseModel):
+    damage_id: int
 
 
 @router.get("/voyage/{voyage_id}/full-track")
@@ -36,3 +42,16 @@ def route_safety(route_id: int):
 def manifest_delivery_check(manifest_id: int):
     """运单装卸核验：运单→航次→卸货交接。"""
     return pipeline.manifest_delivery_check(manifest_id)
+
+
+@router.get("/discharge/{discharge_id}/evidence-candidates")
+def discharge_evidence_candidates(discharge_id: int):
+    """本票可用货损证据集合：同运单同航次且已核实的货损，附排除原因。"""
+    return DischargeService().evidence_candidates(discharge_id)
+
+
+@router.post("/discharge/{discharge_id}/select-evidence")
+def discharge_select_evidence(discharge_id: int, payload: EvidenceSelectPayload):
+    """交接办理窗口选定本票证据：留存附件取值与所用依据，供收货人查验。"""
+    entry, message = DischargeService().select_evidence(discharge_id, payload.damage_id)
+    return {"ok": entry is not None, "message": message, "entry": entry}

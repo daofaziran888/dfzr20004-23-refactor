@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.services.trace_links import build_trace_link_index
 from app.store import store
 
 
@@ -44,16 +45,22 @@ def voyage_full_track(voyage_id: int) -> dict[str, Any]:
     vessel = _find_one("vessel", vessel_id) if vessel_id else None
     route = _find_one("route", route_id) if route_id else None
     lock_bookings = _rows_by_field("lock_booking", "voyage_id", voyage_id)
-    manifests = _rows_by_field("cargo_manifest", "voyage_id", voyage_id)
-    load_plans = _rows_by_field("load_plan", "voyage_id", voyage_id)
     fuel_supplies = _rows_by_field("fuel_supply", "voyage_id", voyage_id)
     port_berths = _rows_by_field("port_berth", "voyage_id", voyage_id)
-    discharges = _rows_by_field("discharge", "voyage_id", voyage_id)
 
-    # 货损关联运单
-    cargo_damages = []
-    for m in manifests:
-        cargo_damages.extend(_rows_by_field("cargo_damage", "cargo_manifest_id", m.get("id")))
+    # 运单、配载、卸货、货损统一走可核对关联集合，与货损追溯同一份口径。
+    link_index = build_trace_link_index()
+    manifests = [link.row for link in link_index.by_voyage("cargo_manifest", voyage_id)]
+    load_plans = [link.row for link in link_index.by_voyage("load_plan", voyage_id)]
+    discharges = [link.row for link in link_index.by_voyage("discharge", voyage_id)]
+
+    # 货损关联运单：经一致性核对后，只保留挂在本航次运单上的货损
+    cargo_damages: list[dict[str, Any]] = []
+    for manifest_link in link_index.by_voyage("cargo_manifest", voyage_id):
+        cargo_damages.extend(
+            link.row for link in link_index.by_manifest(
+                "cargo_damage", manifest_link.id)
+        )
 
     toll_fees = _rows_by_field("toll_fee", "voyage_id", voyage_id)
     incident_logs = _rows_by_field("incident_log", "voyage_id", voyage_id)
@@ -145,18 +152,29 @@ def vessel_operation_panorama(vessel_id: int) -> dict[str, Any]:
 # ── 货损追溯链 ───────────────────────────────────────────────────────
 
 def cargo_damage_trace(damage_id: int) -> dict[str, Any]:
-    """从货损记录出发，追溯：运单→航次→配载→卸货。"""
+    """从货损记录出发，追溯：运单→航次→配载→卸货。
+
+    关联口径与航次全程跟踪共用同一份可核对关联集合：只有通过航次/运单一致性
+    核对的配载、卸货才会进入追溯结果，跨船同名货、同船异票的引用一律不返回。
+    """
     damage = _find_one("cargo_damage", damage_id)
     if not damage:
         return {"found": False, "damage_id": damage_id}
 
+    link_index = build_trace_link_index()
+    damage_link = link_index.get("cargo_damage", damage_id)
+    consistent = damage_link.consistent if damage_link else False
+
     manifest_id = damage.get("cargo_manifest_id")
     voyage_id = damage.get("voyage_id")
 
-    manifest = _find_one("cargo_manifest", manifest_id) if manifest_id else None
+    # 运单仅在关联核对通过时才可追溯；核对不通过的跨票引用不暴露给收货人
+    manifest_link = link_index.get("cargo_manifest", manifest_id) if consistent else None
+    manifest = manifest_link.row if manifest_link else None
     voyage = _find_one("voyage", voyage_id) if voyage_id else None
-    load_plans = _rows_by_field("load_plan", "voyage_id", voyage_id) if voyage_id else []
-    discharges = _rows_by_field("discharge", "voyage_id", voyage_id) if voyage_id else []
+    # 追溯保持航次级深度：返回本航次下核对通过的全部配载与卸货
+    load_plans = [link.row for link in link_index.by_voyage("load_plan", voyage_id)]
+    discharges = [link.row for link in link_index.by_voyage("discharge", voyage_id)]
 
     return {
         "found": True,
